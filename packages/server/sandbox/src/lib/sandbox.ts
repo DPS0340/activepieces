@@ -1,8 +1,10 @@
 import { ActivepiecesError, ErrorCode, isNil, tryCatch } from '@activepieces/core-utils'
 import { type ApLogger, wideEvent } from '@activepieces/server-utils'
-import { PiecePackage } from '@activepieces/shared'
+import { ExecutionMode, NetworkMode, PiecePackage } from '@activepieces/shared'
 import { localExecutionCache } from './cache/local-execution-cache'
+import { isIsolateMode } from './create-sandbox-for-job'
 import { createResolver } from './resolver'
+import { cleanupStaleEgress } from './sandbox/netns'
 import { createSandboxManager, SandboxManager } from './sandbox-manager'
 import {
     CodeArtifact,
@@ -21,13 +23,19 @@ import {
 // (threadSafeMkdir / cache-state), so there is no per-key provision dedup here. execute owns the slot
 // lifecycle: acquire -> provision -> run -> release on success / invalidate on throw, re-raising the
 // sandbox ActivepiecesError codes (timeout / memory / log-size) that handlers already catch. See ADR 0004.
-export function createSandboxRuntime({ concurrency = 1, basePath, getSettings }: CreateSandboxRuntimeParams): Runtime {
+export function createSandboxRuntime({ concurrency = 1, basePath, getSettings, internalApiUrl }: CreateSandboxRuntimeParams): Runtime {
     const managers: SandboxManager[] = Array.from({ length: concurrency }, (_, index) =>
-        createSandboxManager({ boxId: index + 1, basePath, getSettings }),
+        createSandboxManager({ boxId: index + 1, basePath, getSettings, internalApiUrl }),
     )
 
     return {
         async execute({ workerIndex, log, operationType, operation, timeoutInSeconds, provision }: ExecuteParams): Promise<RuntimeExecutionResult> {
+            // Once per process, in isolate+STRICT only: reap ap-egress-* netns/veth/chains leaked by a
+            // previous worker that was SIGKILLed before teardown. Fire-and-forget; never blocks a run.
+            const sweepSettings = getSettings()
+            if (isIsolateMode(sweepSettings.EXECUTION_MODE as ExecutionMode) && sweepSettings.NETWORK_MODE === NetworkMode.STRICT) {
+                void cleanupStaleEgress({ log }).catch(() => undefined)
+            }
             const manager = managers[workerIndex]
             if (isNil(manager)) {
                 throw new ActivepiecesError({
@@ -141,5 +149,7 @@ type CreateSandboxRuntimeParams = {
     concurrency?: number
     basePath: string
     getSettings: () => SandboxSettings
-
+    // The worker's internal app API URL, forwarded to each box's egress setup so a loopback URL
+    // (combined WORKER_AND_APP container) can be rewritten to the reachable gateway veth IP.
+    internalApiUrl?: string
 }

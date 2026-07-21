@@ -1,9 +1,9 @@
 import { createServer } from 'http'
 import os from 'os'
 import { ActivepiecesError, isNil, spreadIfDefined, tryCatch } from '@activepieces/core-utils'
-import { createResolver, createSandboxRuntime, Runtime } from '@activepieces/sandbox'
+import { assertEgressCapabilities, createResolver, createSandboxRuntime, isIsolateMode, Runtime } from '@activepieces/sandbox'
 import { apVersionUtil, onCallService, systemUsage, UNKNOWN_VERSION, wideEvent } from '@activepieces/server-utils'
-import { ApiToWorkerContract, ConsumeJobRequest, createNotifyServer, createRpcClient, EngineResponseStatus, ExecutionMode, JobData, SandboxInformation, WebsocketServerEvent, WorkerJobType, WorkerMachineHealthcheckRequest, WorkerProps, WorkerSettingsResponse, WorkerToApiContract } from '@activepieces/shared'
+import { ApiToWorkerContract, ConsumeJobRequest, createNotifyServer, createRpcClient, EngineResponseStatus, ExecutionMode, JobData, NetworkMode, SandboxInformation, WebsocketServerEvent, WorkerJobType, WorkerMachineHealthcheckRequest, WorkerProps, WorkerSettingsResponse, WorkerToApiContract } from '@activepieces/shared'
 import { createLogger } from 'evlog'
 import { nanoid } from 'nanoid'
 import { io, Socket } from 'socket.io-client'
@@ -61,6 +61,7 @@ const workerHostname = os.hostname()
 let healthServerInstance: ReturnType<typeof createServer> | null = null
 
 let runtime: Runtime | null = null
+let egressCapabilityState: 'unknown' | 'ok' | 'unavailable' = 'unknown'
 
 // Jobs executing across all poll loops. stop() waits for these to finish + report before tearing
 // down, so a deploy doesn't orphan them in the app's BullMQ `active` list. Abrupt death (OOM/SIGKILL)
@@ -186,7 +187,16 @@ async function startPollingWorkers(apiClient: WorkerToApiContract): Promise<void
         concurrency,
         basePath: sandboxConfig.getCacheBasePath(),
         getSettings: () => sandboxConfig.getSandboxSettings(),
+        internalApiUrl: getApiUrl(),
     })
+
+    // Verify STRICT-egress capabilities before taking ANY jobs. If they are missing, pause polling so
+    // this worker idles loudly (zero throughput, obvious) instead of accepting jobs it will fail one by
+    // one. Cached: it will not self-heal on reconnect until the worker is restarted with the fix.
+    if (!(await ensureEgressCapabilities())) {
+        polling = false
+        return
+    }
 
     // Fire-and-forget: warm the piece cache for this platform's flows without blocking the poll loop.
     void runtime.prewarm({
@@ -295,6 +305,32 @@ async function drainInFlightJobs(): Promise<void> {
     if (inFlightJobs > 0) {
         logger.warn({ inFlightJobs }, 'Drain timeout reached with jobs still in flight; leaving them for the stalled-scan to reclaim')
     }
+}
+
+// Verify the STRICT-egress capabilities once, at settings-load time, and GATE polling on the result so
+// a worker missing CAP_NET_ADMIN or iproute2/iptables idles loudly instead of accepting jobs it will
+// fail one by one (the lazy per-box netns creation would otherwise be the first thing to touch them).
+// The result is cached: an 'unavailable' verdict does NOT self-heal on reconnect — the worker must be
+// restarted once the privileges/tooling are fixed (mirrors the version-skew gate's fail-closed posture).
+async function ensureEgressCapabilities(): Promise<boolean> {
+    if (egressCapabilityState !== 'unknown') {
+        return egressCapabilityState === 'ok'
+    }
+    const settings = sandboxConfig.getSandboxSettings()
+    const strictIsolate = isIsolateMode(settings.EXECUTION_MODE as ExecutionMode) && settings.NETWORK_MODE === NetworkMode.STRICT
+    if (!strictIsolate) {
+        egressCapabilityState = 'ok'
+        return true
+    }
+    const { error } = await tryCatch(() => assertEgressCapabilities())
+    if (error) {
+        egressCapabilityState = 'unavailable'
+        logger.error({ error: String(error) }, 'STRICT egress capabilities are missing — pausing polling so this worker takes NO jobs instead of failing every one; fix worker privileges/tooling (CAP_NET_ADMIN, iproute2, iptables, writable net.ipv4.ip_forward) and restart the worker')
+        return false
+    }
+    egressCapabilityState = 'ok'
+    logger.info('STRICT egress capabilities verified')
+    return true
 }
 
 // Kill the current runtime (and the job running on it) without awaiting — awaiting the shutdown
